@@ -9,13 +9,14 @@
  */
 
 import {ai, generateWithFallback} from '@/ai/genkit';
+import {generateJsonWithGroq} from '@/ai/model-retry';
 import {executeAIAction} from '@/ai/action-guard';
 import {AIInputError} from '@/ai/errors';
 import {MAX_AI_TEXT_CHARACTERS} from '@/ai/generation-limits';
 import { getYouTubeSource } from '@/services/youtube';
 import {z} from 'genkit';
 import {type AIActionResult} from '@/types/ai-action';
-import {PROMPT_SYSTEM_INSTRUCTIONS} from '@/ai/prompt-security';
+import {PROMPT_SYSTEM_INSTRUCTIONS, wrapUntrustedContent} from '@/ai/prompt-security';
 import { QuizOutputSchema, type QuizQuestion } from '@/ai/schemas/quiz-schemas';
 
 const GenerateQuizInputSchema = z.object({
@@ -69,12 +70,29 @@ const generateQuizFlow = ai.defineFlow(
         youtubeUrl,
         questionCount: input.questionCount ?? 10,
     };
-    return generateWithFallback(async model => {
-      const { output } = await prompt(promptInput, {
-        model,
-        config: { maxOutputTokens: 4096 },
+    try {
+      return await generateWithFallback(async model => {
+        const { output } = await prompt(promptInput, {
+          model,
+          config: { maxOutputTokens: 4096 },
+        });
+        return GenerateQuizOutputSchema.parse(output);
       });
-      return GenerateQuizOutputSchema.parse(output);
-    });
+    } catch (geminiErr) {
+      if (!process.env.GROQ_API_KEY || youtubeUrl) {
+        throw geminiErr;
+      }
+
+      const rawGroq = await generateJsonWithGroq<unknown>({
+        system: PROMPT_SYSTEM_INSTRUCTIONS,
+        prompt: `You are a quiz generator. Generate exactly ${promptInput.questionCount} questions based on the following content:
+${wrapUntrustedContent(content)}
+
+Return a JSON object with one key "questions", an array of objects. Each question must have "prompt" (non-empty string), "options" (array of exactly 4 distinct non-empty strings), "correctIndex" (integer from 0 to 3), "explanation" (non-empty string), and optional "emoji" (string). Generate unique questions and keep all content grounded in the supplied material.`,
+        maxTokens: 4096,
+      });
+
+      return GenerateQuizOutputSchema.parse(rawGroq);
+    }
   }
 );

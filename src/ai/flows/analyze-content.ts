@@ -9,13 +9,14 @@
  */
 
 import {ai, generateWithFallback} from '@/ai/genkit';
+import {generateJsonWithGroq} from '@/ai/model-retry';
 import {z} from 'genkit';
 import { getYouTubeSource } from '@/services/youtube';
 import {executeAIAction} from '@/ai/action-guard';
 import {AIInputError} from '@/ai/errors';
 import {MAX_AI_TEXT_CHARACTERS} from '@/ai/generation-limits';
 import {type AIActionResult} from '@/types/ai-action';
-import {PROMPT_SYSTEM_INSTRUCTIONS} from '@/ai/prompt-security';
+import {PROMPT_SYSTEM_INSTRUCTIONS, wrapUntrustedContent} from '@/ai/prompt-security';
 
 const ConceptSchema = z.object({
   id: z.string().describe('A unique identifier for the concept (e.g., "concept-1").'),
@@ -106,9 +107,35 @@ const analyzeContentFlow = ai.defineFlow(
       }
     }
     
-    const { output } = await generateWithFallback(model =>
-      analysisPrompt(processedInput, {model})
-    );
+    let output: AnalyzeContentOutput | null | undefined;
+    try {
+      ({output} = await generateWithFallback(model =>
+        analysisPrompt(processedInput, {model})
+      ));
+    } catch (geminiErr) {
+      if (
+        !process.env.GROQ_API_KEY ||
+        processedInput.youtubeUrl ||
+        (
+          !processedInput.text?.trim() &&
+          (processedInput.imageDataUri || processedInput.audioDataUri)
+        )
+      ) {
+        throw geminiErr;
+      }
+
+      const rawGroq = await generateJsonWithGroq<unknown>({
+        system: PROMPT_SYSTEM_INSTRUCTIONS,
+        prompt: `You are an expert in semantic analysis and concept mapping. Analyze the supplied content and identify its main concepts and relationships.
+
+Content:
+${wrapUntrustedContent(processedInput.text ?? '')}
+
+Return a JSON object with exactly two keys: "concepts" and "relationships". "concepts" must be an array of objects with "id" (unique string), "name" (string), and "description" (brief string). "relationships" must be an array of objects with "source" and "target" (concept IDs) and "label" (descriptive relationship string). Ground all concepts and relationships in the supplied content.`,
+        maxTokens: 2048,
+      });
+      output = AnalyzeContentOutputSchema.parse(rawGroq);
+    }
     
     if (!output) {
       throw new Error("Failed to generate concept map.");

@@ -10,6 +10,7 @@
  */
 
 import {ai, generateWithFallback} from '@/ai/genkit';
+import {generateJsonWithGroq} from '@/ai/model-retry';
 import {executeAIAction} from '@/ai/action-guard';
 import {AIInputError} from '@/ai/errors';
 import {
@@ -19,7 +20,7 @@ import {
 import { getYouTubeSource } from '@/services/youtube';
 import {z} from 'genkit';
 import {type AIActionResult} from '@/types/ai-action';
-import {PROMPT_SYSTEM_INSTRUCTIONS} from '@/ai/prompt-security';
+import {PROMPT_SYSTEM_INSTRUCTIONS, wrapUntrustedContent} from '@/ai/prompt-security';
 
 const GenerateFlashcardsInputSchema = z.object({
   text: z.string().trim().min(3).max(MAX_FLASHCARD_INPUT_CHARACTERS).optional().describe('The text to generate flashcards from.'),
@@ -87,15 +88,35 @@ const generateFlashcardsFlow = ai.defineFlow(
       throw new AIInputError('No usable content was found. Please check the source and try again.');
     }
 
-    const {output} = await generateWithFallback(model =>
-      prompt(
-        { content: content || undefined, youtubeUrl },
-        {
-          ...(model ? {model} : {}),
-          config: {maxOutputTokens: 2048},
-        }
-      )
-    );
+    let output: z.infer<typeof GenerateFlashcardsOutputSchema> | null | undefined;
+    try {
+      ({output} = await generateWithFallback(model =>
+        prompt(
+          { content: content || undefined, youtubeUrl },
+          {
+            ...(model ? {model} : {}),
+            config: {maxOutputTokens: 2048},
+          }
+        )
+      ));
+    } catch (geminiErr) {
+      if (!process.env.GROQ_API_KEY || youtubeUrl) {
+        throw geminiErr;
+      }
+
+      const rawGroq = await generateJsonWithGroq<unknown>({
+        system: PROMPT_SYSTEM_INSTRUCTIONS,
+        prompt: `You are an expert at creating flashcards for students. Generate 8–10 highly focused cards, using fewer only for extremely short source content. Keep each front and back to 1–2 concise sentences.
+
+Source content:
+${wrapUntrustedContent(content)}
+
+Return a JSON object with one key "flashcards", an array of objects. Each flashcard must have "question" (string), "answer" (string), "emoji" (a single relevant emoji character), and "color" (a visually appealing hex color code with good contrast for dark text).`,
+        maxTokens: 2048,
+      });
+      output = GenerateFlashcardsOutputSchema.parse(rawGroq);
+    }
+
     if (!output) {
       throw new Error('Failed to generate flashcards.');
     }

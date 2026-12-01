@@ -9,13 +9,14 @@
  */
 
 import {ai, generateWithFallback} from '@/ai/genkit';
+import {generateJsonWithGroq} from '@/ai/model-retry';
 import {executeAIAction} from '@/ai/action-guard';
 import {MAX_AI_TEXT_CHARACTERS} from '@/ai/generation-limits';
 import {AIInputError} from '@/ai/errors';
 import {getYouTubeSource} from '@/services/youtube';
 import {z} from 'genkit';
 import {type AIActionResult} from '@/types/ai-action';
-import {PROMPT_SYSTEM_INSTRUCTIONS} from '@/ai/prompt-security';
+import {PROMPT_SYSTEM_INSTRUCTIONS, wrapUntrustedContent} from '@/ai/prompt-security';
 
 const ExplainLikeImFiveInputSchema = z.object({
   text: z.string().trim().min(1).max(MAX_AI_TEXT_CHARACTERS).optional().describe('The text content to explain.'),
@@ -93,14 +94,37 @@ const eli5Flow = ai.defineFlow(
       throw new AIInputError('No usable content was found. Please check the source and try again.');
     }
 
-    const { output } = await generateWithFallback(model =>
-      generateContentPrompt(
-        processedInput,
-        model
-          ? { model, config: { maxOutputTokens: 2048 } }
-          : { config: { maxOutputTokens: 2048 } }
-      )
-    );
+    let output: ExplainLikeImFiveOutput | null | undefined;
+    try {
+      ({output} = await generateWithFallback(model =>
+        generateContentPrompt(
+          processedInput,
+          model
+            ? { model, config: { maxOutputTokens: 2048 } }
+            : { config: { maxOutputTokens: 2048 } }
+        )
+      ));
+    } catch (geminiErr) {
+      if (
+        !process.env.GROQ_API_KEY ||
+        processedInput.youtubeUrl ||
+        !processedInput.text?.trim()
+      ) {
+        throw geminiErr;
+      }
+
+      const rawGroq = await generateJsonWithGroq<unknown>({
+        system: PROMPT_SYSTEM_INSTRUCTIONS,
+        prompt: `You are an expert at explaining complex topics simply. Explain the supplied content at the ${processedInput.difficulty} difficulty level. For easy, use simple words, short sentences, and relatable analogies; for medium, assume high-school understanding; for hard, assume college-level understanding. Format the explanation as markdown and provide a 1–2 word image-search hint.
+
+Content:
+${wrapUntrustedContent(processedInput.text)}
+
+Return a JSON object with "explanation" (markdown string) and optional "imageHint" (one- or two-word string).`,
+        maxTokens: 2048,
+      });
+      output = ExplainLikeImFiveOutputSchema.parse(rawGroq);
+    }
     
     if (!output) {
       throw new Error("Failed to generate explanation.");
