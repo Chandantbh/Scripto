@@ -1,4 +1,3 @@
-
 'use server';
 
 /**
@@ -10,6 +9,7 @@
  */
 
 import {ai, generateWithFallback} from '@/ai/genkit';
+import {generateJsonWithGroq} from '@/ai/model-retry';
 import {executeAIAction} from '@/ai/action-guard';
 import {AIInputError} from '@/ai/errors';
 import {MAX_AI_TEXT_CHARACTERS} from '@/ai/generation-limits';
@@ -67,19 +67,40 @@ const generateNotesFlow = ai.defineFlow(
     if (!content.trim() && !youtubeUrl) {
       throw new AIInputError('No usable content was found. Please check the source and try again.');
     }
-    
-    const {output} = await generateWithFallback(model =>
-      generateNotesPrompt({
-        content: content || undefined,
-        youtubeUrl,
-        format: input.format ?? 'Detailed',
-      }, model ? { model, config: { maxOutputTokens: 4096 } } : { config: { maxOutputTokens: 4096 } })
-    );
 
-    if (!output) {
-      throw new Error("Failed to generate notes.");
+    const format = input.format ?? 'Detailed';
+
+    try {
+      const {output} = await generateWithFallback(model =>
+        generateNotesPrompt({
+          content: content || undefined,
+          youtubeUrl,
+          format,
+        }, model ? { model, config: { maxOutputTokens: 4096 } } : { config: { maxOutputTokens: 4096 } })
+      );
+
+      if (!output) {
+        throw new Error("Failed to generate notes.");
+      }
+
+      return output;
+    } catch (geminiErr) {
+      if (!process.env.GROQ_API_KEY || !content.trim()) {
+        throw geminiErr;
+      }
+
+      const rawGroq = await generateJsonWithGroq<unknown>({
+        system: PROMPT_SYSTEM_INSTRUCTIONS,
+        prompt: `You are an expert note-taker. Generate detailed, well-structured, and easy-to-understand notes from the following content. Use markdown for formatting, including headings, lists, and bold text to highlight key points.
+Use the requested ${format} note format. If Concise, keep it short. If Cornell, use Cues, Notes, and Summary sections.
+
+${wrapUntrustedContent('study_material', content)}
+
+Return a JSON object with a single key "notes" containing the markdown string.`,
+        maxTokens: 4096,
+      });
+
+      return GenerateNotesOutputSchema.parse(rawGroq);
     }
-
-    return output;
   }
 );
