@@ -94,7 +94,7 @@ const generateNotesFlow = ai.defineFlow(
         prompt: `You are an expert note-taker. Generate detailed, well-structured, and easy-to-understand notes from the following content. Use markdown for formatting, including headings, lists, and bold text to highlight key points.
 Use the requested ${format} note format. If Concise, keep it short. If Cornell, use Cues, Notes, and Summary sections.
 
-${wrapUntrustedContent('study_material', content)}
+${wrapUntrustedContent(content)}
 
 Return a JSON object with a single key "notes" containing the markdown string.`,
         maxTokens: 4096,
